@@ -49,7 +49,7 @@
   <ItemGroup>
     <PackageReference Include="HdrHistogram" Version="2.5.0"/>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4"/>
-    <PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.661903"/>
+    <PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.750501" />
   </ItemGroup>
   
 </Project>
