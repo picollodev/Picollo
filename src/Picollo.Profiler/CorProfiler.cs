@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Threading;
 using Microsoft.Extensions.Logging;
+using Picollo.Profiler.IpResolution;
 using Picollo.Profiling;
 using Picollo.Profiling.Messages;
 using Silhouette;
@@ -37,8 +38,12 @@ public partial class CorProfiler : CorProfilerCallback10Base
             return HResult.E_FAIL;
         }
 
-        return HResult.S_OK;
+        return SetEventMask();
     }
+
+    internal HResult SetEventMask(COR_PRF_MONITOR samplingFlags = COR_PRF_MONITOR.COR_PRF_MONITOR_NONE) =>
+        ICorProfilerInfo5.SetEventMask2(samplingFlags | COR_PRF_MONITOR.COR_PRF_MONITOR_ASSEMBLY_LOADS,
+            COR_PRF_HIGH_MONITOR.COR_PRF_HIGH_MONITOR_DYNAMIC_FUNCTION_UNLOADS);
 
     protected override HResult ProfilerAttachComplete()
     {
@@ -89,7 +94,8 @@ public partial class CorProfiler : CorProfilerCallback10Base
                 var withInfo = 0 != (diagnosticsFlags & DiagnosticsFlags.WithInfo);
                 var level = withDebug ? LogLevel.Debug : withInfo ? LogLevel.Information : LogLevel.Warning;
 
-                Logger.ConfigureSession(withFile ? configuration.GetSessionOutputDir() : null, withConsole, level);
+                session.SessionDirectoryPath = configuration.GetSessionOutputDir();
+                Logger.ConfigureSession(withFile ? session.SessionDirectoryPath : null, withConsole, level);
 
                 Configuration = configuration;
                 ThreadsLookup.SetFilters(configuration.ProfilerConfiguration.OsThreadIdFilter, configuration.ProfilerConfiguration.ThreadNameFilter);
@@ -101,7 +107,8 @@ public partial class CorProfiler : CorProfilerCallback10Base
                     existingProfiler.Dispose();
                 }
 
-                var profiler = new Profiler(this, session.SendInputChunk, session.SendCallCounters, _ => _globalCts.Cancel());
+                var profiler = new Profiler(this, session.SendInputChunk, session.SendCallCounters,
+                    _globalCts.Token, _ => _globalCts.Cancel());
                 Log.LogDebug("Created profiler session state");
 
                 var onAttachState = configuration.ProfilerConfiguration.OnAttachState;
@@ -124,7 +131,8 @@ public partial class CorProfiler : CorProfilerCallback10Base
             session.OnStartReceived += message =>
             {
                 Log.LogDebug($"OnStartReceived callback received with segment name '{message.SegmentName}'");
-                var profiler = Profiler ??= new Profiler(this, session.SendInputChunk, session.SendCallCounters, _ => _globalCts.Cancel());
+                var profiler = Profiler ??= new Profiler(this, session.SendInputChunk, session.SendCallCounters,
+                    _globalCts.Token, _ => _globalCts.Cancel());
 
                 var initialState = profiler.State;
 
@@ -164,7 +172,7 @@ public partial class CorProfiler : CorProfilerCallback10Base
             Log.LogDebug("Session processing started");
         };
 
-        ProfilerSession.OnSessionDisconnected += _ =>
+        ProfilerSession.OnSessionDisconnected += session =>
         {
             Log.LogDebug("OnSessionDisconnected callback received");
 
@@ -175,6 +183,11 @@ public partial class CorProfiler : CorProfilerCallback10Base
             profiler?.Dispose();
 
             sessionCts?.Dispose();
+
+            if (OperatingSystem.IsLinux() && session.SessionDirectoryPath is { } sessionDirectory &&
+                Configuration?.ProfilerConfiguration.DiagnosticsFlags is { } diagnosticsFlags &&
+                (diagnosticsFlags & DiagnosticsFlags.WithNetMapsCopy) != 0)
+                PerfMapResolver.CopyPerfMap(sessionDirectory);
 
             Log.LogDebug("Profiler stopped");
             Logger.Shutdown();
@@ -194,7 +207,10 @@ public partial class CorProfiler : CorProfilerCallback10Base
         var threads = this.ICorProfilerInfo4.EnumThreads().ThrowIfFailed().AsEnumerable();
         foreach (ThreadId thread in threads)
         {
-            var osThreadId = this.ICorProfilerInfo.GetThreadInfo(thread).ThrowIfFailed();
+            var (result, osThreadId) = ICorProfilerInfo.GetThreadInfo(thread);
+            if (result == HResult.E_INVALIDARG)
+                continue; // The enumerated ID no longer identifies a managed thread.
+            result.ThrowIfFailed();
             count++;
             yield return (thread.Value, osThreadId);
         }
@@ -213,7 +229,7 @@ public partial class CorProfiler : CorProfilerCallback10Base
     {
         var managedThreadId = threadId.Value;
         var threadInfo = ThreadsLookup.GetOrCreate(managedThreadId, (uint)osThreadId);
-        Profiler?.AddThread(threadInfo);
+        Profiler?.EnqueueCallback(CallbackAction.AddThread, threadInfo);
         Log.LogDebug($"ThreadAssignedToOSThread callback received for managed thread: {threadInfo}");
         return HResult.S_OK;
     }
@@ -224,7 +240,7 @@ public partial class CorProfiler : CorProfilerCallback10Base
         Log.LogDebug($"ThreadDestroyed callback received for managed thread {managedThreadId}");
 
         if (ThreadsLookup.TryRemove(managedThreadId, 0, out ThreadInfo? threadInfo))
-            Profiler?.OnThreadDestroyed(threadInfo);
+            Profiler?.EnqueueCallback(CallbackAction.RemoveThread, threadInfo);
         
         return HResult.S_OK;
     }
@@ -236,7 +252,7 @@ public partial class CorProfiler : CorProfilerCallback10Base
         
         var threadInfo = ThreadsLookup.UpdateNameByManagedId(threadId.Value, nameStr);
         
-        Profiler?.OnThreadRenamed(threadInfo);
+        Profiler?.EnqueueCallback(CallbackAction.ReevaluateThread, threadInfo);
         
         return HResult.S_OK;
     }
@@ -245,6 +261,25 @@ public partial class CorProfiler : CorProfilerCallback10Base
     {
         var config = Configuration;
         pfShouldInline = config is null || (config.ProfilerConfiguration.ProfilingFlags & ProfilingFlags.DisableInlining) == 0;
+        return HResult.S_OK;
+    }
+
+    protected override HResult AssemblyUnloadStarted(AssemblyId assemblyId)
+    {
+        var (result, assembly) = ICorProfilerInfo.GetAssemblyInfo(assemblyId);
+        if (result.IsOK && _managedModules.TryRemove(assembly.ModuleId, out var module))
+            Profiler?.EnqueueCallback(CallbackAction.UnloadModule, module);
+
+        return HResult.S_OK;
+    }
+
+    protected override HResult AssemblyUnloadFinished(AssemblyId assemblyId, HResult hrStatus) => HResult.S_OK;
+
+    protected override HResult DynamicMethodUnloaded(FunctionId functionId)
+    {
+        if (_dynamicMethods.TryRemove(functionId, out var method))
+            Profiler?.EnqueueCallback(CallbackAction.UnloadDynamicMethod, method);
+
         return HResult.S_OK;
     }
 
@@ -260,6 +295,9 @@ public partial class CorProfiler : CorProfilerCallback10Base
         Profiler?.Dispose();
         return HResult.S_OK;
     }
+
+    internal void OnPerfMapSymbolReplaced(PerfMapResolver.PerfMapSymbol symbol) =>
+        Profiler?.EnqueueCallback(CallbackAction.PerfMapSymbolReplaced, symbol);
 
     protected override HResult Shutdown()
     {

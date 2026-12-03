@@ -248,19 +248,74 @@ int read_cpu_pmu_info(uint32_t* version,
 #if defined(__i386__) || defined(__x86_64__)
     unsigned int eax, ebx, ecx, edx;
 
-    if (__get_cpuid_max(0, NULL) < 0x0Au)
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx))
         return 0;
 
-    if (!__get_cpuid_count(0x0Au, 0, &eax, &ebx, &ecx, &edx))
+    const unsigned int max_basic_leaf = eax;
+    if (ebx == signature_AMD_ebx && edx == signature_AMD_edx && ecx == signature_AMD_ecx)
+    {
+        if (__get_cpuid(0x80000022u, &eax, &ebx, &ecx, &edx) && (eax & 1u))
+        {
+            // PerfMonV2 reports the number of core counters in NumCorePmc.
+            if ((ebx & 0x0fu) == 0)
+                return 0;
+
+            *version = 2;
+            *programmable_counters = ebx & 0x0fu;
+        }
+        else
+        {
+            if (!__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx))
+                return 0;
+
+            // PerfCtrExtCore extends the legacy set from four counters to six.
+            *version = 1;
+            *programmable_counters = (ecx & (1u << 23)) ? 6u : 4u;
+        }
+
+        *programmable_width = 48;
+        return 1;
+    }
+
+    if (max_basic_leaf < 0x0Au)
         return 0;
 
+    __cpuid_count(0x0Au, 0, eax, ebx, ecx, edx);
     *version = eax & 0xffu;
+    if (*version == 0)
+        return 0;
+
     *programmable_counters = (eax >> 8) & 0xffu;
     *programmable_width = (eax >> 16) & 0xffu;
     *ebx_vector_length = (eax >> 24) & 0xffu;
     *unavailable_events_ebx = ebx;
-    *fixed_counters = edx & 0x1fu;
-    *fixed_width = (edx >> 5) & 0xffu;
+
+    if (*version >= 2)
+    {
+        *fixed_counters = edx & 0x1fu;
+        *fixed_width = (edx >> 5) & 0xffu;
+        if (*version >= 5)
+        {
+            // ECX can enumerate fixed counters beyond the contiguous range.
+            unsigned int fixed_mask = ((1u << *fixed_counters) - 1u) | ecx;
+            *fixed_counters = (uint32_t)__builtin_popcount(fixed_mask);
+        }
+    }
+
+    if (max_basic_leaf >= 0x23u)
+    {
+        __cpuid_count(7, 1, eax, ebx, ecx, edx);
+        if (eax & (1u << 8)) // ArchPerfmonExt
+        {
+            __cpuid_count(0x23u, 0, eax, ebx, ecx, edx);
+            if (eax & (1u << 1)) // Subleaf 1 provides per-logical-CPU counter masks.
+            {
+                __cpuid_count(0x23u, 1, eax, ebx, ecx, edx);
+                *programmable_counters = (uint32_t)__builtin_popcount(eax);
+                *fixed_counters = (uint32_t)__builtin_popcount(ebx);
+            }
+        }
+    }
 
     return 1;
 #else

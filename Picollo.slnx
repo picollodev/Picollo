@@ -16,6 +16,7 @@
     <File Path="src/Directory.Build.targets" />
   </Folder>
   <Folder Name="/Tests/">
+    <Project Path="src/Picollo.Profiler.Tests/Picollo.Profiler.Tests.csproj" />
     <Project Path="src/Picollo.Runner/Picollo.Runner.csproj" />
     <Project Path="src/Picollo.Tests/Picollo.Tests.csproj" />
   </Folder>

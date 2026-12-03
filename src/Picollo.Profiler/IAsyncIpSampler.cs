@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Threading;
 using Picollo.Internal.SyncPipelines;
 using Picollo.Internal.SyncPipelines.Framed;
+using Picollo.Profiler.IpResolution;
 
 namespace Picollo.Profiler;
 
@@ -21,6 +23,12 @@ internal interface INativeIpSampler : IStartStop
 {
     FramedSyncPipeReader Output { get; }
     
+    bool TryGetCachedNativeMethod(ulong ip, [NotNullWhen(true)] out ResolvedNativeMethod? method);
+
+    // Reuse one frame per loaded mapping and symbol start, or per mapping for a module-only result.
+    ResolvedNativeMethod? ResolveNativeMethod(ulong ip);
+
+    void OnSampleConsumerStopped();
     void OnThreadAdded(uint osThreadId);
 
     void OnThreadRemoved(uint osThreadId);
@@ -47,6 +55,14 @@ internal abstract class NativeSamplerBase : INativeIpSampler
     public abstract void Dispose();
     public abstract void Start(CancellationToken cancellationToken);
     public abstract void Stop();
+    public virtual bool TryGetCachedNativeMethod(ulong ip, [NotNullWhen(true)] out ResolvedNativeMethod? method)
+    {
+        method = null;
+        return false;
+    }
+
+    public virtual ResolvedNativeMethod? ResolveNativeMethod(ulong ip) => null;
+    public virtual void OnSampleConsumerStopped() { }
     public abstract void OnThreadAdded(uint osThreadId);
     public abstract void OnThreadRemoved(uint osThreadId);
     

@@ -26,6 +26,16 @@ internal class ThreadInfo
         $"{nameof(ManagedThreadId)}: {ManagedThreadId}, {nameof(OsThreadId)}: {OsThreadId}, {nameof(Name)}: {Name}, {nameof(SumbittedTo)}: {SumbittedTo}";
 }
 
+internal enum CallbackAction
+{
+    RemoveThread,
+    ReevaluateThread,
+    AddThread,
+    UnloadModule,
+    UnloadDynamicMethod,
+    PerfMapSymbolReplaced
+}
+
 internal class ThreadsLookup
 {
     public static readonly ThreadsLookup Instance = new();

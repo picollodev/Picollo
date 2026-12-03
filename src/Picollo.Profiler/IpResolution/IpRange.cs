@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Picollo.Profiler.IpResolution;
 
@@ -77,6 +79,7 @@ public readonly struct IpRange : IEquatable<IpRange>, IComparable<IpRange>
 
     public static bool operator !=(IpRange left, IpRange right) => !left.Equals(right);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int CompareTo(IpRange other)
     {
         if (this.Size == 0 && other.Size > 0)
@@ -146,7 +149,7 @@ public readonly struct IpRange : IEquatable<IpRange>, IComparable<IpRange>
     }
 }
 
-public readonly struct IpRange<T> : IComparable<IpRange<T>>
+public readonly struct IpRange<T> : IComparable<IpRange<T>>, IEquatable<IpRange<T>>
 {
     public IpRange Range { get; }
     public T Value { get; }
@@ -176,6 +179,7 @@ public readonly struct IpRange<T> : IComparable<IpRange<T>>
 
     public static implicit operator IpRange(IpRange<T> range) => range.Range;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int CompareTo(IpRange<T> other) => Range.CompareTo(other.Range);
 
     public (IpRange<T> Before, IpRange<T> After) SubtractRange(IpRange range)
@@ -186,4 +190,10 @@ public readonly struct IpRange<T> : IComparable<IpRange<T>>
     }
 
     public override string ToString() => $"IpRange<{typeof(T).Namespace}>({Start}, {Size}, {Range.Generation}, {Range.Flags}, {Value})";
+
+    public bool Equals(IpRange<T> other) => Range.Equals(other.Range);
+
+    public override bool Equals(object? obj) => obj is IpRange<T> other && Equals(other);
+
+    public override int GetHashCode() => Range.GetHashCode();
 }

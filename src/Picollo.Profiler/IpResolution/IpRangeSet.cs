@@ -2,17 +2,18 @@
 
 namespace Picollo.Profiler.IpResolution;
 
-public class IpRangeSet
+public struct IpRangeSet
 {
-    private IpRange[] _ranges = [];
+    private IpRange[]? _ranges;
+    private volatile int _count;
 
-    public int Count => _ranges.Length;
+    public readonly int Count => _count;
 
-    public bool Contains(IpRange range) => _ranges.Contains(range);
+    public readonly bool Contains(IpRange range) => Ranges.Contains(range);
 
-    public bool Contains(ulong ip)
+    public readonly bool Contains(ulong ip)
     {
-        foreach (IpRange ipRange in _ranges)
+        foreach (IpRange ipRange in Ranges)
         {
             if (ipRange.Contains(ip))
                 return true;
@@ -21,23 +22,31 @@ public class IpRangeSet
         return false;
     }
 
-    public ReadOnlySpan<IpRange> Ranges => _ranges;
-
-    public IpRange FirstRange
+    public readonly ReadOnlySpan<IpRange> Ranges
     {
         get
         {
-            IpRange[] ipRanges = _ranges;
-            return ipRanges.Length > 0 ? ipRanges[0] : default;
+            // Read the published count before the backing array, which may have just grown.
+            int count = _count;
+            return _ranges.AsSpan(0, count);
         }
     }
 
-    public int ImpliedCount
+    public readonly IpRange FirstRange
+    {
+        get
+        {
+            var ranges = Ranges;
+            return ranges.IsEmpty ? default : ranges[0];
+        }
+    }
+
+    public readonly int ImpliedCount
     {
         get
         {
             var count = 0;
-            foreach (IpRange range in _ranges)
+            foreach (IpRange range in Ranges)
             {
                 count += range.IsImplied ? 1 : 0;
             }
@@ -52,8 +61,9 @@ public class IpRangeSet
     /// <returns>Number of ranges added</returns>
     public int Update(params ReadOnlySpan<IpRange> newRanges)
     {
-        var ranges = _ranges;
-        
+        int oldSize = _count;
+        var ranges = _ranges.AsSpan(0, oldSize);
+
         var skipCount = 0;
         for (int i = 0; i < ranges.Length; i++)
         {
@@ -61,7 +71,7 @@ public class IpRangeSet
             if (newRanges.Contains(range))
             {
                 skipCount++;
-                if ((range.Flags & IpRange.IpRangeFlags.Stale) != 0)
+                if (range.IsStale)
                     ranges[i] = range.WithFlags(range.Flags & ~IpRange.IpRangeFlags.Stale);
             }
             else if (!range.IsImplied)
@@ -70,37 +80,36 @@ public class IpRangeSet
             }
         }
 
-        var candidateItems = newRanges.Length - skipCount;
-        var oldSize = ranges.Length;
-        var generation = oldSize > 0 ? ranges[oldSize - 1].Generation + 1 : 0u;
+        int candidateItems = newRanges.Length - skipCount;
+        if (candidateItems <= 0)
+            return 0;
 
-        if (candidateItems > 0)
+        uint generation = oldSize > 0 ? ranges[oldSize - 1].Generation + 1 : 0u;
+        int required = oldSize + candidateItems;
+        int capacity = _ranges?.Length ?? 0;
+        if (required > capacity)
         {
-            var newSize = _ranges.Length + candidateItems;
-            Array.Resize(ref _ranges, newSize);
-            ranges = _ranges;
-
-            var idx = oldSize;
-
-            for (int i = 0; i < newRanges.Length; i++)
-            {
-                IpRange newRange = newRanges[i];
-                
-                // Stale is per owner, clean just in case, it's a new range for this owner
-                newRange = newRange.WithFlags(newRange.Flags & ~IpRange.IpRangeFlags.Stale);
-                
-                if (ranges.AsSpan(0, idx).Contains(newRange))
-                    continue;
-                
-                ranges[idx++] = newRange.IsImplied 
-                    ? newRange.WithGeneration(0) // Many implied ranges can increase generation above max 15
-                    : newRange.WithGeneration(generation);
-            }
-
-            if (idx != ranges.Length)
-                Array.Resize(ref _ranges, idx);
+            capacity = Math.Max(1, capacity);
+            while (capacity < required)
+                capacity = checked(capacity * 2);
+            Array.Resize(ref _ranges, capacity);
         }
 
-        return _ranges.Length - oldSize;
+        ranges = _ranges.AsSpan();
+        int idx = oldSize;
+        for (int i = 0; i < newRanges.Length; i++)
+        {
+            // Stale is per owner, clean just in case, it's a new range for this owner.
+            IpRange newRange = newRanges[i].WithFlags(newRanges[i].Flags & ~IpRange.IpRangeFlags.Stale);
+            if (ranges[..idx].Contains(newRange))
+                continue;
+
+            ranges[idx++] = newRange.IsImplied
+                ? newRange.WithGeneration(0) // Many implied ranges can increase generation above max 15.
+                : newRange.WithGeneration(generation);
+        }
+
+        _count = idx;
+        return idx - oldSize;
     }
 }

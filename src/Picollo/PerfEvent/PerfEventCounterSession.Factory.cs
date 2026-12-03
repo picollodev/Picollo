@@ -1,5 +1,5 @@
 ﻿using System;
-using System.IO;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace Picollo.PerfEvent;
@@ -39,7 +39,7 @@ public partial class PerfEventCounterSession
             fd = NativeMethods.PerfEventOpen(in attr, pid: 0, cpu: -1, groupFd: -1, flags: 0);
             return true;
         }
-        catch (IOException)
+        catch (Win32Exception)
         {
             return false;
         }
@@ -134,19 +134,6 @@ public partial class PerfEventCounterSession
         {
             Session.EnsureNotOpened();
             Session._enabled = enabled;
-            return this;
-        }
-
-        /// <summary>
-        /// Adds counters for <see cref="PerfHardwareCounterId.Instructions"/>, <see cref="PerfHardwareCounterId.CpuCycles"/> and <see cref="PerfHardwareCounterId.RefCpuCycles"/>.
-        /// These counters should always be available on x64 and do not consume programmable counter slots. 
-        /// </summary>
-        public PerfEventCounterSessionFactory WithFixedCounters()
-        {
-            Session.EnsureNotOpened();
-            WithHardwareCounter(PerfHardwareCounterId.Instructions);
-            WithHardwareCounter(PerfHardwareCounterId.CpuCycles);
-            WithHardwareCounter(PerfHardwareCounterId.RefCpuCycles);
             return this;
         }
 

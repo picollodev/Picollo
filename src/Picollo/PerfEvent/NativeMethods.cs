@@ -74,7 +74,10 @@ internal static partial class NativeMethods
         var fd = SysCallPerfEventOpen(perfEventOpenSyscallNumber, in attr, pid, cpu, groupFd, flags);
 
         if (fd < 0)
-            ThrowLastPInvokeError("perf_event_open failed");
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(error, $"perf_event_open failed. errno={error} ({Marshal.GetPInvokeErrorMessage(error)})");
+        }
 
         return checked((int)fd);
     }

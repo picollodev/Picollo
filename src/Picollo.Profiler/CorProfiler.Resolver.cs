@@ -15,106 +15,97 @@ namespace Picollo.Profiler;
 
 public partial class CorProfiler
 {
-    // Note that concurrent dictionaries are just defensive here.
-    // When things are stable, review and replace with normal ones if there is no concurrency possible
     private readonly ConcurrentDictionary<ModuleId, ManagedResolvedModule> _managedModules = new();
-    private readonly ConcurrentDictionary<ManagedResolvedMethod.Key, ManagedResolvedMethod> _managedMethods = new();
+    private readonly ConcurrentDictionary<FunctionId, ManagedResolvedMethod> _dynamicMethods = new();
     // TODO Cleanup/Dispose them on Profile stop/dispose or session disconnect 
     
     [ThreadStatic]
     private static IpRange[]? s_tempIpRanges;
 
-    internal IResolvedMethod ResolveMethod(ulong ip, bool isKernel)
+    internal bool TryGetManagedFunction(ulong ip, out FunctionFromIP function)
     {
-        if (isKernel)
-            return KernelModule.MethodPlaceholder;
-
-        if (TryResolveManagedMethod(ip, out var managedMethod))
-            return managedMethod ?? UnknownModule.ManagedPlaceholder;
-
-        return UnknownModule.NativePlaceholder;
-    }
-
-    /// <summary>
-    /// Returns true is the method is managed. The method itself can be unresolved and null. 
-    /// </summary>
-    private bool TryResolveManagedMethod(ulong ip, out ManagedResolvedMethod? managedMethod)
-    {
-        managedMethod = null;
         try
         {
-            (HResult res, FunctionFromIP functionFromIp) = ICorProfilerInfo8.GetFunctionFromIP3((nint)ip);
-            if (!res.IsOK)
-                return false;
-
-            FunctionId functionId = functionFromIp.FunctionId;
-
-            // TODO GetFunctionInfo can fail for metadata-less managed functions such as LCG methods and IL stubs.
-            // Check IsFunctionDynamic first and use GetDynamicFunctionInfo before requiring metadata; once
-            // GetFunctionFromIP3 succeeds, later resolution failures must remain unknown-managed, not native.
-            (res, FunctionInfo functionInfo) = ICorProfilerInfo2.GetFunctionInfo(functionId);
-            if (!res.IsOK)
-                return true;
-
-            var isDynamic = ICorProfilerInfo8.IsFunctionDynamic(functionId).ThrowIfFailed();
-            ManagedResolvedModule module;
-            if (isDynamic)
-            {
-                module = ManagedResolvedModule.Dynamic;
-            }
-            else
-            {
-                ModuleInfoWithName2 moduleInfo = ICorProfilerInfo3.GetModuleInfo2(functionInfo.ModuleId).ThrowIfFailed();
-                if (!_managedModules.TryGetValue(functionInfo.ModuleId, out module))
-                {
-                    module = new ManagedResolvedModule(functionInfo.ModuleId, Path.GetFileName(moduleInfo.ModuleName), moduleInfo.ModuleName,
-                        new IpRange((ulong)moduleInfo.BaseLoadAddress, 1));
-                    _managedModules[module.ModuleId] = module;
-                }
-            }
-
-            var methodKey = new ManagedResolvedMethod.Key(module, functionInfo);
-
-            if (_managedMethods.TryGetValue(methodKey, out managedMethod))
-            {
-                // We reached this line because the cache has failed by IP, but we do cache methods by identity.
-                // First, check that the cached method indeed does not know about the IP, it may have a new JIT tier.
-                // In that case, add new IP ranges. If the IP is already known, throw as it should not happen.
-
-                if (managedMethod.IpRangeSet.Contains(ip))
-                    throw new InvalidOperationException($"A managed method {managedMethod} already contains IP={ip}");
-
-                var ipRanges = GetIpRanges(functionId, functionFromIp.ReJitId, ip);
-                if (ipRanges.Length == 0)
-                {
-                    Log.LogWarning($"Cannot find IP ranges for a known method: {managedMethod}");
-                    // return false;
-                }
-
-                managedMethod.IpRangeSet.Update(ipRanges);
-
-                if (!managedMethod.IpRangeSet.Contains(ip))
-                    throw new InvalidOperationException($"A managed method {managedMethod} does not contains IP={ip} after GetIpRanges+Update");
-
-                return true;
-            }
-
-            var resolved = TryResolveManagedMethod(ip, functionFromIp, functionInfo, module, out managedMethod);
-
-            if (managedMethod is not null)
-                _managedMethods[methodKey] = managedMethod;
-
-            if (!resolved)
-            {
-                Log.LogWarning($"Cannot resolve a managed method: {functionFromIp}");
-            }
-
-            return true; // Managed even if not resolved
+            (HResult result, function) = ICorProfilerInfo8.GetFunctionFromIP3((nint)ip);
+            return result.IsOK;
         }
         catch
         {
+            function = default;
             return false;
         }
+    }
+
+    internal ManagedResolvedMethod? ResolveManagedMethod(ulong ip, FunctionFromIP function)
+    {
+        FunctionInfo functionInfo = default;
+        ManagedResolvedModule? module = null;
+        var functionId = function.FunctionId;
+        try
+        {
+            ManagedResolvedMethod? cached = null;
+            var (dynamicResult, isDynamic) = ICorProfilerInfo8.IsFunctionDynamic(functionId);
+            if (dynamicResult.IsOK && isDynamic)
+            {
+                module = ManagedResolvedModule.Dynamic;
+                _dynamicMethods.TryGetValue(functionId, out cached);
+            }
+            else
+            {
+                var (infoResult, info) = ICorProfilerInfo2.GetFunctionInfo(functionId);
+                if (infoResult.IsOK)
+                {
+                    functionInfo = info;
+                    if (!_managedModules.TryGetValue(info.ModuleId, out module))
+                    {
+                        var image = ICorProfilerInfo3.GetModuleInfo2(info.ModuleId).ThrowIfFailed();
+                        string moduleName = Path.GetFileName(image.ModuleName);
+                        var (assemblyResult, assembly) = ICorProfilerInfo.GetAssemblyInfo(image.AssemblyId);
+                        string assemblySimpleName;
+                        if (assemblyResult.IsOK && !string.IsNullOrEmpty(assembly.AssemblyName))
+                            assemblySimpleName = assembly.AssemblyName;
+                        else
+                            assemblySimpleName = moduleName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? moduleName[..^4] : moduleName;
+
+                        module = new ManagedResolvedModule(info.ModuleId, moduleName, image.ModuleName, assemblySimpleName,
+                            new IpRange((ulong)image.BaseLoadAddress, 1));
+                        _managedModules[info.ModuleId] = module;
+                    }
+                    module.Methods.TryGetValue(info.Token, out cached);
+                }
+            }
+
+            if (module is not null)
+            {
+                if (cached is not null)
+                {
+                    if (!cached.IpRangeSet.Contains(ip))
+                    {
+                        cached.IpRangeSet.Update(GetIpRanges(functionId, function.ReJitId, ip));
+                        if (Log.IsEnabled(LogLevel.Debug))
+                            Log.LogDebug("Resolved IP 0x{IP:x} using CLR code ranges for {Method} (frame {FrameId})",
+                                ip, cached.ToString(), cached.Index);
+                    }
+                    return cached;
+                }
+
+                if (TryResolveManagedMethod(ip, function, functionInfo, module, out var method))
+                {
+                    if (module.IsDynamic)
+                        _dynamicMethods[functionId] = method;
+                    if (Log.IsEnabled(LogLevel.Debug))
+                        Log.LogDebug("Resolved IP 0x{IP:x} to {Method} (frame {FrameId}) using {Source}",
+                            ip, method.ToString(), method.Index, module.IsDynamic ? "CLR dynamic function info" : "CLR metadata");
+                    return method;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.LogDebug(ex, "Cannot resolve managed function {FunctionId}", functionId);
+        }
+
+        return null;
     }
 
     private bool TryResolveManagedMethod(ulong ip, FunctionFromIP functionFromIp, FunctionInfo functionInfo, ManagedResolvedModule module,
@@ -133,17 +124,11 @@ public partial class CorProfiler
             if (module.IsDynamic)
             {
                 var dynamicFunctionInfoWithName = ICorProfilerInfo8.GetDynamicFunctionInfo(functionId).ThrowIfFailed();
-                // signature = dynamicFunctionInfoWithName.Signature;
-                // moduleInfo = ICorProfilerInfo3.GetModuleInfo2(dynamicFunctionInfoWithName.ModuleId).ThrowIfFailed();
-
-                var typeName = functionInfo.ModuleId.ToString();
                 var methodName = dynamicFunctionInfoWithName.Name;
-                var metadata = CreateFallbackMethodMetadata(typeName, methodName);
-                managedMethod = new ManagedResolvedMethod(functionId, functionInfo, module, typeName, methodName,
-                    null, ImmutableArray<string>.Empty, metadata, ipRanges);
+                if (string.IsNullOrWhiteSpace(methodName))
+                    return false;
 
-                // Console.WriteLine($"Resolved dynamic method: {managedMethod} with {ipRanges[0]}");
-                // Console.WriteLine($"DYNAMIC: name {methodName}, {moduleInfo.ModuleName}, {functionInfo.ModuleId}, {dynamicFunctionInfoWithName.ModuleId}, {moduleInfo.BaseLoadAddress}, {ipRanges.Count}, {ipRanges[0]}");
+                managedMethod = new ManagedResolvedMethod(module, CreateFallbackMethodMetadata(PicolloConstants.DynamicModuleName, methodName), ipRanges, functionInfo);
             }
             else
             {
@@ -180,10 +165,12 @@ public partial class CorProfiler
                     }
                 }
 
+                if (string.IsNullOrWhiteSpace(metadata?.Name ?? methodName))
+                    return false;
+
                 metadata ??= CreateFallbackMethodMetadata(typeDefProps.TypeName, methodProps.Name);
 
-                managedMethod = new ManagedResolvedMethod(functionId, functionInfo, module, typeName, methodName, returnType,
-                    parameterTypes, metadata, ipRanges)
+                managedMethod = new ManagedResolvedMethod(module, metadata, ipRanges, functionInfo)
                 {
                     IsDllImportPinvoke = isDllImportPinvoke,
                     IsLibraryImport = isLibraryImport,
@@ -227,8 +214,11 @@ public partial class CorProfiler
         RESIZE_CODE_START:
         Span<nint> codeStartAddresses = stackalloc nint[stackAllocSize];
 
+        const uint insufficientBuffer = 0x8007007A; // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+        
         var res = ICorProfilerInfo9.GetNativeCodeStartAddresses(functionId, reJitId, codeStartAddresses, out uint nbCodeStartAddresses);
-        if (!res.IsOK)
+        
+        if (!res.IsOK && unchecked((uint)res.Code) != insufficientBuffer)
         {
             Log.LogError(
                 $"{nameof(ICorProfilerInfo9.GetNativeCodeStartAddresses)}(functionId={functionId}) for IP={ip} returned non-OK status: {res.Code} - {res.ToString()}");
@@ -307,6 +297,9 @@ public partial class CorProfiler
 
         if (!containsIp)
         {
+            Log.LogDebug("CLR code ranges for function {FunctionId} do not cover sampled IP 0x{IP:x}. Adding a one-byte implied range.",
+                functionId.Value, ip);
+
             if (count == ipRanges.Length)
             {
                 Log.LogWarning(

@@ -27,6 +27,10 @@ public enum ProfilerState
 
 public class ProfilerConfiguration
 {
+    /// <summary>Ask CoreCLR for a text perf map before Linux sampling starts.</summary>
+    [JsonIgnore]
+    public bool EnablePerfMapOnAttach { get; set; }
+
     [JsonPropertyName("start_on_attach")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public ProfilerState OnAttachState { get; set; } = ProfilerState.Idle;

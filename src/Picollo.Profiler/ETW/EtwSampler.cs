@@ -8,7 +8,7 @@ using Picollo.Profiler.IpResolution;
 
 namespace Picollo.Profiler.ETW;
 
-internal sealed class EtwSampler : NativeSamplerBase
+internal sealed partial class EtwSampler : NativeSamplerBase
 {
     private static readonly ILogger Log = Logger.ForType<CorProfiler>();
 
@@ -113,6 +113,10 @@ internal sealed class EtwSampler : NativeSamplerBase
 
         Log.LogDebug("Enabled Kernel provider");
 
+        session.Source.Kernel.ImageDCStart += OnImageLoad;
+        session.Source.Kernel.ImageLoad += OnImageLoad;
+        session.Source.Kernel.ImageUnload += OnImageUnload;
+
         if (withCallchain)
         {
             session.Source.Kernel.StackWalkStack += e =>
@@ -145,10 +149,13 @@ internal sealed class EtwSampler : NativeSamplerBase
                         for (int i = 1; i < frameCount; i++)
                         {
                             ulong ipCallchain = e.InstructionPointer(i);
+                            if (ipCallchain == 0)
+                                break;
                             if (EtwSampler.IsKernelAddress(ipCallchain))
                                 continue;
 
-                            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(ips[(callChainCount * sizeof(ulong))..], ipCallchain);
+                            // A caller frame holds the return address after the call instruction.
+                            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(ips[(callChainCount * sizeof(ulong))..], ipCallchain - 1);
 
                             callChainCount++;
                         }

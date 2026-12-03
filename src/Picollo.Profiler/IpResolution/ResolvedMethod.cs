@@ -6,12 +6,11 @@ namespace Picollo.Profiler.IpResolution;
 internal interface IResolvedMethod : IWithRanges, IWithHitCount, IMethodCounters
 {
     ResolvedModule Module { get; }
-
-    string ModuleOrClassName { get; }
-
+    
     string? ClassName { get; }
     string MethodName { get; }
     int Index { get; }
+    int ImpliedRangeCount { get; }
 }
 
 public abstract class ResolvedMethod : IResolvedMethod
@@ -25,7 +24,10 @@ public abstract class ResolvedMethod : IResolvedMethod
     public abstract string? ClassName { get; }
     public string MethodName { get; }
 
-    public IpRangeSet IpRangeSet { get; } = new();
+    private IpRangeSet _ipRangeSet;
+    public ref IpRangeSet IpRangeSet => ref _ipRangeSet;
+    public ReadOnlySpan<IpRange> Ranges => _ipRangeSet.Ranges;
+    int IResolvedMethod.ImpliedRangeCount => _ipRangeSet.ImpliedCount;
 
     protected ResolvedMethod(ResolvedModule module, string methodName, ReadOnlySpan<IpRange> ipRanges)
     {
@@ -37,27 +39,7 @@ public abstract class ResolvedMethod : IResolvedMethod
 
         Module = module;
         MethodName = methodName;
-        IpRangeSet.Update(ipRanges);
-    }
-
-    public string ModuleOrClassName
-    {
-        get
-        {
-            if (Module.IsNative || Module.IsKernel)
-                return string.IsNullOrEmpty(Module.ModuleName) ? "Unknown" : Module.ModuleName;
-
-            string moduleName = Module.ModuleName;
-            string? className = ClassName;
-
-            if (!string.IsNullOrEmpty(moduleName) && !string.IsNullOrEmpty(className))
-                return $"{moduleName}!{className}";
-
-            if (!string.IsNullOrEmpty(className))
-                return string.IsNullOrEmpty(moduleName) ? className : $"{moduleName}!{className}";
-
-            return string.IsNullOrEmpty(moduleName) ? "Unknown" : moduleName;
-        }
+        _ipRangeSet.Update(ipRanges);
     }
 
     public long HitCount { get; set; }
@@ -76,8 +58,12 @@ public abstract class ResolvedMethod : IResolvedMethod
         OwnPlusCount = 0;
     }
 
-    public int GetFrameType() =>
-        Module.IsUnknown ? 0 : Module.IsManaged ? 1 : Module.IsNative ? 2 : 3;
+    public int GetFrameType()
+    {
+        if (Module.IsUnknown)
+            return 0;
+        return Module.IsManaged ? 1 : Module.IsNative ? 2 : 3;
+    }
 
     public override string ToString()
     {
@@ -91,8 +77,8 @@ public abstract class ResolvedMethod : IResolvedMethod
 
     public string GetName()
     {
-        if (Module.IsNative || Module.IsKernel)
-            return $"{MethodName}";
+        if (string.IsNullOrEmpty(ClassName))
+            return MethodName;
 
         return $"{ClassName}.{MethodName}";
     }

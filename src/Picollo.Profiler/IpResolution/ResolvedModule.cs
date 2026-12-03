@@ -11,11 +11,13 @@ public abstract class ResolvedModule : IEquatable<ResolvedModule>, IWithRanges, 
 
     public long Index { get; }
 
-    public IpRangeSet IpRangeSet { get; } = new();
+    private IpRangeSet _ipRangeSet;
+    public ref IpRangeSet IpRangeSet => ref _ipRangeSet;
+    public ReadOnlySpan<IpRange> Ranges => _ipRangeSet.Ranges;
 
     public long HitCount { get; set; }
 
-    public IpRange ModuleRange => IpRangeSet.FirstRange;
+    public IpRange ModuleRange => _ipRangeSet.FirstRange;
 
     public bool IsKernel { get; }
 
@@ -42,7 +44,7 @@ public abstract class ResolvedModule : IEquatable<ResolvedModule>, IWithRanges, 
 
         ModuleName = moduleName;
         ModulePath = modulePath;
-        IpRangeSet.Update(range);
+        _ipRangeSet.Update(range);
         IsKernel = isKernel;
     }
 
@@ -97,13 +99,14 @@ public class UnknownModule : ResolvedModule
     public static readonly UnknownModule Module = new();
 
     public static readonly ManagedResolvedMethod ManagedPlaceholder =
-        new(default, default, Module, "unknown_managed", "unknown_managed", null, new ImmutableArray<string>(),
-            new MethodMetadata(new TypeMetadata("", "unknown_managed"), "unknown_managed", null, ImmutableArray<ParameterMetadata>.Empty),
-            Module.IpRangeSet.Ranges);
+        new(Module,
+            new MethodMetadata(new TypeMetadata("", PicolloConstants.UnknownManagedMethodName), PicolloConstants.UnknownManagedMethodName, null, ImmutableArray<ParameterMetadata>.Empty),
+            Module.Ranges,
+            null);
 
-    public static readonly ResolvedNativeMethod NativePlaceholder = new(Module, "unknown_native", Module.ModuleRange);
+    public static readonly ResolvedNativeMethod NativePlaceholder = new(Module, PicolloConstants.UnknownNativeMethodName, Module.ModuleRange);
 
-    private UnknownModule() : base("[unknown]", "[unknown]", new IpRange(0, 0), false)
+    private UnknownModule() : base(PicolloConstants.UnknownModuleName, PicolloConstants.UnknownModuleName, new IpRange(0, 0), false)
     {
         IsUnknown = true;
     }

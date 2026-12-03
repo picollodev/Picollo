@@ -1,12 +1,13 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>disable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <PublishAot>true</PublishAot>
+    <UseNativeLibPrefix>false</UseNativeLibPrefix>
     <IsAotCompatible>true</IsAotCompatible>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' AND $([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Windows)))">win-x64</RuntimeIdentifier>
@@ -40,6 +41,9 @@
     <None Include="$(PublishDir)Picollo.Profiler.so" Pack="true" PackagePath="buildTransitive/native" Visible="false" />
     <NativeLibrary Include="$(MSBuildProjectDirectory)/libpicollo_native.a" />
     <DirectPInvoke Include="picollo_native" />
+    <NativeLibrary Include="/usr/lib/llvm-19/lib/libc++abi.a" />
+    <DirectPInvoke Include="cpp_demangler!__cxa_demangle" />
+    <LinkerArg Include="-Wl,--exclude-libs,libc++abi.a" />
   </ItemGroup>
 
   <Target Name="BuildPicolloNativeStaticLibrary"

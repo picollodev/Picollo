@@ -122,8 +122,8 @@ internal sealed unsafe class PerfEventSamplingSession : IDisposable
     private ulong _sampleFrequency;
     private const int WakeupEvents = 100; // TODO Review the value when using poll()
 
-    private int _fd;
-    private nint _mmapPage;
+    private int _fd = -1;
+    private nint _mmapPage = -1;
     private readonly nuint _mmapLength;
     private readonly byte* _data;
     private readonly int _dataSize;

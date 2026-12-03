@@ -3,6 +3,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <ProfilerTargetFramework>net11.0</ProfilerTargetFramework>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
@@ -17,29 +18,29 @@
   </ItemGroup>
 
   <Target Name="PublishProfiler" BeforeTargets="PrepareForBuild">
-    <Exec Condition="$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Windows))) AND !Exists('$(MSBuildProjectDirectory)\..\Picollo.Profiler\bin\Release\$(TargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.dll')"
+    <Exec Condition="$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Windows))) AND !Exists('$(MSBuildProjectDirectory)\..\Picollo.Profiler\bin\Release\$(ProfilerTargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.dll')"
           Command="&quot;$(MSBuildProjectDirectory)\..\Picollo.Profiler\publish.cmd&quot;" />
-    <Exec Condition="$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Linux))) AND !Exists('$(MSBuildProjectDirectory)/../Picollo.Profiler/bin/Release/$(TargetFramework)/$(RuntimeIdentifier)/publish/Picollo.Profiler.so')"
+    <Exec Condition="$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Linux))) AND !Exists('$(MSBuildProjectDirectory)/../Picollo.Profiler/bin/Release/$(ProfilerTargetFramework)/$(RuntimeIdentifier)/publish/Picollo.Profiler.so')"
           Command="bash &quot;$(MSBuildProjectDirectory)/../Picollo.Profiler/publish.sh&quot;" />
   </Target>
 
   <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">
-    <Content Include="..\Picollo.Profiler\bin\Release\$(TargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.dll">
+    <Content Include="..\Picollo.Profiler\bin\Release\$(ProfilerTargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>Picollo.Profiler.dll</Link>
     </Content>
-    <Content Include="..\Picollo.Profiler\bin\Release\$(TargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.pdb">
+    <Content Include="..\Picollo.Profiler\bin\Release\$(ProfilerTargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.pdb">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>Picollo.Profiler.pdb</Link>
     </Content>
   </ItemGroup>
 
   <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))">
-    <Content Include="..\Picollo.Profiler\bin\Release\$(TargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.so">
+    <Content Include="..\Picollo.Profiler\bin\Release\$(ProfilerTargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.so">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>Picollo.Profiler.so</Link>
     </Content>
-    <Content Include="..\Picollo.Profiler\bin\Release\$(TargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.so.dbg">
+    <Content Include="..\Picollo.Profiler\bin\Release\$(ProfilerTargetFramework)\$(RuntimeIdentifier)\publish\Picollo.Profiler.so.dbg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>Picollo.Profiler.so.dbg</Link>
     </Content>
@@ -47,6 +48,7 @@
 
   <ItemGroup>
     <PackageReference Include="HdrHistogram" Version="2.5.0"/>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4"/>
     <PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.661903"/>
   </ItemGroup>
   

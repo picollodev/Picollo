@@ -4,18 +4,25 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Diagnostics.NETCore.Client;
+using Picollo.PerfEvent;
 using Picollo.Profiling;
 
 namespace Picollo.Runner;
 
 public static class ProfilerTests
 {
+    private static long s_nativeCallChecksum;
+    private static int s_hashChecksum;
+    private static int s_managedChecksum;
     private static byte[] _arr = new byte[100_000];
     private static readonly JsonSerializerOptions s_jsonOptions = new();
 
@@ -23,9 +30,15 @@ public static class ProfilerTests
     {
         Thread.CurrentThread.Name = "Picollo Attach Sample";
         
-        var profilerSession = ProfilerClient
-            .AttachProfiler(onAttachState: ProfilerState.DryRun, sessionName: "Sample attach", threadNameFilter: ["picollo"],
-                diagnosticsFlags: DiagnosticsFlags.WithDebug | DiagnosticsFlags.WithConsole | DiagnosticsFlags.WithFile);
+        var profilerSession = ProfilerClient.AttachProfiler(new ProfilerConfiguration
+        {
+            OnAttachState = ProfilerState.DryRun,
+            SessionName = "Sample attach",
+            ThreadNameFilter = ["picollo"],
+            DiagnosticsFlags = DiagnosticsFlags.WithDebug | DiagnosticsFlags.WithConsole | DiagnosticsFlags.WithFile |
+                               DiagnosticsFlags.WithNetMapsCopy,
+            EnablePerfMapOnAttach = true,
+        });
 
         var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 
@@ -67,7 +80,7 @@ public static class ProfilerTests
     {
         const int valueRange = 100_000_000;
         const int repeatsPerPayload = 16;
-        const int iterationsPerPayload = 250_000;
+        const int iterationsPerPayload = 32_000;
         const int keyShift = 12;
         const int flushLineThreshold = 512;
         TimeSpan flushInterval = TimeSpan.FromMilliseconds(15);
@@ -94,15 +107,13 @@ public static class ProfilerTests
 
             foreach (string payload in payloads.GetConsumingEnumerable())
             {
-                var dictionary = JsonSerializer.Deserialize<Dictionary<long, List<long>>>(payload, s_jsonOptions)
+                var dictionary = Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<long, List<long>>>(payload)
                                  ?? new Dictionary<long, List<long>>();
 
                 for (int i = 0; i < repeatsPerPayload; i++)
                 {
                     long sum = SumDictionaryValues(dictionary, flatValues);
                     AppendSum(writer, stream, pendingLines, ref pendingLineCount, flushStopwatch, flushInterval, flushLineThreshold, sum);
-                    flatValues.Clear();
-                    flatValues.TrimExcess();
                 }
             }
 
@@ -113,13 +124,40 @@ public static class ProfilerTests
             Name = "Picollo Workload2 Worker"
         };
 
-        workerThread.Start();
-
         var rng = new Random(42);
+        var hashInput = new byte[64 * 1024];
+        var lookup = new Dictionary<int, int>(32_768);
+        for (int i = 0; i < 32_768; i++)
+            lookup.Add(i, i * 3);
+
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var stopExpressions = new CancellationTokenSource();
+        var expressionThread = new Thread(() =>
+        {
+            int value = 1;
+            var stop = stopExpressions.Token;
+            while (!stop.IsCancellationRequested)
+                value = SampleCompiledExpression(value, stop);
+        })
+        {
+            IsBackground = true,
+            Name = "Picollo Expressions"
+        };
+
+        workerThread.Start();
+        expressionThread.Start();
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
+                SampleClockAndNativeCalls();
+                SampleRandomAndHash(rng, hashInput, sha256);
+
+                // Reuse the random bytes as lookup keys and sort them after hashing.
+                var values = MemoryMarshal.Cast<byte, int>(hashInput.AsSpan());
+                int checksum = SampleDictionaryLookups(lookup, values) ^ SampleSpanSort(values);
+                Volatile.Write(ref s_managedChecksum, checksum);
+
                 var dictionary = new Dictionary<long, List<long>>();
 
                 for (int i = 0; i < iterationsPerPayload; i++)
@@ -133,7 +171,7 @@ public static class ProfilerTests
                         dictionary.Add(key, list);
                     }
 
-                    if (list.Find(existing => existing == value) < 0)
+                    if (!list.Contains(value))
                         list.Add(value);
                 }
 
@@ -146,7 +184,9 @@ public static class ProfilerTests
         }
         finally
         {
+            stopExpressions.Cancel();
             payloads.CompleteAdding();
+            expressionThread.Join();
             workerThread.Join();
         }
     }
@@ -154,12 +194,9 @@ public static class ProfilerTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long SumDictionaryValues(Dictionary<long, List<long>> dictionary, List<long> flatValues)
     {
-        var nestedLists = new List<List<long>>(dictionary.Count);
+        flatValues.Clear();
         foreach (List<long> list in dictionary.Values)
-            nestedLists.Add(list);
-
-        foreach (long value in nestedLists.SelectMany(list => list))
-            flatValues.Add(value);
+            flatValues.AddRange(list);
 
         flatValues.Sort();
 
@@ -207,5 +244,92 @@ public static class ProfilerTests
         pendingLines.Clear();
         pendingLineCount = 0;
         flushStopwatch.Restart();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SampleClockAndNativeCalls()
+    {
+        long checksum = SampleClock();
+        for (int i = 0; i < 250_000; i++)
+            checksum += CpuUtils.GetCpu();
+
+        if (PerfEventCounterSession.IsSupported)
+            checksum += SampleCpuPmuInfo();
+
+        Volatile.Write(ref s_nativeCallChecksum, checksum);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long SampleClock()
+    {
+        long checksum = 0;
+        for (int i = 0; i < 125_000; i++)
+            checksum ^= DateTime.UtcNow.Ticks;
+
+        return checksum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long SampleCpuPmuInfo()
+    {
+        long checksum = 0;
+        for (int i = 0; i < 1_638; i++)
+        {
+            PerfEventCounterSession.TryGetNumberOfCounters(out uint fixedCounters, out uint programmableCounters);
+            checksum += fixedCounters + programmableCounters;
+        }
+
+        return checksum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SampleRandomAndHash(Random rng, byte[] input, IncrementalHash sha256)
+    {
+        rng.NextBytes(input);
+        for (int i = 0; i < 21; i++)
+            sha256.AppendData(input);
+
+        Span<byte> digest = stackalloc byte[32];
+        sha256.GetHashAndReset(digest);
+        Volatile.Write(ref s_hashChecksum, digest[0]);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SampleDictionaryLookups(Dictionary<int, int> lookup, ReadOnlySpan<int> values)
+    {
+        int sum = 0;
+        for (int pass = 0; pass < 16; pass++)
+        {
+            foreach (int value in values)
+            {
+                int key = (value + pass) & 0xffff;
+                if (lookup.TryGetValue(key, out int found))
+                    sum += found;
+            }
+        }
+
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SampleSpanSort(Span<int> values)
+    {
+        values.Sort();
+        return values[values.Length / 2];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SampleCompiledExpression(int value, CancellationToken stop)
+    {
+        long nextCompilation = Environment.TickCount64 + 500;
+        Expression<Func<int, int>> expression = x => unchecked(x * 31 + 1);
+        var step = expression.Compile();
+        do
+        {
+            for (int i = 0; i < 32; i++)
+                value = step(value);
+        } while (Environment.TickCount64 < nextCompilation && !stop.IsCancellationRequested);
+
+        return value;
     }
 }

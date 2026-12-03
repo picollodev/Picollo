@@ -1,19 +1,17 @@
-﻿using System.Collections;
-using System.Collections.Generic;
-using System.Collections.Immutable;
+﻿using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 
 namespace Picollo.Profiler.IpResolution;
 
-internal class IpRangeCache<T> : IEnumerable<IpRange<T>> where T : class, IWithRanges, IWithHitCount
+internal class IpRangeCache<T> where T : class, IWithRanges, IWithHitCount
 {
     // The big problem is not lookup time but copying of array-based sorted collections on startup
     // So there is a tree that accommodates inserts well and a front cache for hottest methods 
 
     // TODO Do optimizations later, at least measure. Or just clean up the hot cache comments.
     
-    private ImmutableSortedSet<IpRange<T>> _coldCache = ImmutableSortedSet<IpRange<T>>.Empty;
+    private volatile ImmutableSortedSet<IpRange<T>> _coldCache = ImmutableSortedSet<IpRange<T>>.Empty;
     // private PriorityQueue<T, long>? _hotQueue;
     // private List<IpRange<T>>? _hotCache;
     // private List<IpRange<T>>? _hotCacheStandby0;
@@ -21,6 +19,9 @@ internal class IpRangeCache<T> : IEnumerable<IpRange<T>> where T : class, IWithR
     // private long _hotHit;
     // private long _hotMiss;
 
+
+    public int Count => _coldCache.Count;
+    
     private readonly Lock _lock = new();
 
     // public IpRangeCache(int hotCacheSize = 0)
@@ -64,10 +65,10 @@ internal class IpRangeCache<T> : IEnumerable<IpRange<T>> where T : class, IWithR
         //     }
         // }
 
-        if (_coldCache.TryGetValue(IpRange<T>.Needle(ip), out var actualValue))
+        if (TryFindRange(ip, out var actualValue))
         {
             // _hotMiss++;
-            value = actualValue.Value;
+            value = actualValue.Owner;
             return true;
         }
 
@@ -75,51 +76,83 @@ internal class IpRangeCache<T> : IEnumerable<IpRange<T>> where T : class, IWithR
         return false;
     }
 
+    public bool TryFindRange(ulong ip, out (ulong Start, ulong Length, T Owner) entry)
+    {
+        if (_coldCache.TryGetValue(IpRange<T>.Needle(ip), out var found))
+        {
+            entry = (found.Start, found.Size, found.Value);
+            return true;
+        }
+
+        entry = default;
+        return false;
+    }
+
+    public void AddOrReplaceRange(IpRange range, T value)
+    {
+        lock (_lock)
+            _coldCache = ReplaceRange(_coldCache, range, value);
+    }
+
     /// <summary>
-    /// Add ranges from the value if the ranges do not exist in the cache yet.
-    /// If there is a conflict, prefer higher generation or non-stale range.
+    /// Replace the covered addresses with the incoming ranges. Stale ranges cannot displace live ones.
     /// </summary>
     public void AddOrReplaceRanges(T value)
     {
         lock (_lock)
         {
             // DropHotCache();
+            var updated = _coldCache;
+            foreach (IpRange range in value.Ranges)
+                updated = ReplaceRange(updated, range, value);
 
-            var ipRangeSet = value.IpRangeSet;
-
-            foreach (IpRange ipRange in ipRangeSet.Ranges)
-            {
-                IpRange<T> needle = IpRange<T>.Needle(ipRange.Start);
-
-                if (_coldCache.TryGetValue(needle, out var actualValue))
-                {
-                    if (actualValue.Range == ipRange && actualValue.Value.Equals(value))
-                        continue;
-
-                    // Do not replace non-stale range with a stale one
-                    if (ipRange.IsStale && !actualValue.Range.IsStale)
-                        continue;
-
-                    // Console.WriteLine($"Replaced a range {actualValue.Range}/{actualValue.Value} with {ipRange}/{value}");
-                    _coldCache = _coldCache.Remove(actualValue);
-
-                    var (before, after) = actualValue.SubtractRange(ipRange);
-                    
-                    if(before.Size > 0)
-                        _coldCache = _coldCache.Add(before);    
-
-                    if(after.Size > 0)
-                        _coldCache = _coldCache.Add(after);    
-                }
-
-                _coldCache = _coldCache.Add(new IpRange<T>(ipRange, value));
-            }
+            _coldCache = updated;
         }
     }
 
-    public ImmutableSortedSet<IpRange<T>>.Enumerator GetEnumerator() => _coldCache.GetEnumerator();
+    private static ImmutableSortedSet<IpRange<T>> ReplaceRange(ImmutableSortedSet<IpRange<T>> previous, IpRange range, T value)
+    {
+        if (range.Size == 0)
+            return previous;
 
-    IEnumerator<IpRange<T>> IEnumerable<IpRange<T>>.GetEnumerator() => GetEnumerator();
+        int index = previous.IndexOf(IpRange<T>.Needle(range.Start));
+        // A miss gives the insertion point. A range starting in a gap can still cover later entries.
+        if (index < 0)
+            index = ~index;
 
-    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        var updated = previous;
+        var pending = range;
+        for (; index < previous.Count; index++)
+        {
+            var existing = previous[index];
+            if (existing.Start >= range.EndExclusive)
+                break;
+
+            if (existing.Range == range && ReferenceEquals(existing.Value, value) &&
+                existing.Range.Flags == range.Flags && existing.Range.Generation == range.Generation)
+                return previous;
+
+            // Do not replace non-stale range with a stale one.
+            if (range.IsStale && !existing.Range.IsStale)
+            {
+                var (beforeLiveRange, afterLiveRange) = pending.SubtractRange(existing.Range);
+                if (beforeLiveRange.Size > 0)
+                    updated = updated.Add(new IpRange<T>(beforeLiveRange, value));
+                pending = afterLiveRange;
+                continue;
+            }
+
+            // Console.WriteLine($"Replaced a range {existing.Range}/{existing.Value} with {range}/{value}");
+            updated = updated.Remove(existing);
+            var (before, after) = existing.SubtractRange(range);
+            if (before.Size > 0)
+                updated = updated.Add(before);
+            if (after.Size > 0)
+                updated = updated.Add(after);
+        }
+
+        if (pending.Size > 0)
+            updated = updated.Add(new IpRange<T>(pending, value));
+        return updated;
+    }
 }

@@ -13,11 +13,11 @@ namespace Picollo.Profiler;
 
 internal sealed class SampleCollector
 {
-    private readonly IpRangeCache<IResolvedMethod> _methodCache = new();
+    private readonly IpRangeLookup<IResolvedMethod> _managedMethodCache = new();
     private (int Tid, ThreadSampleCollector? ThreadCache) _lastThreadCache;
     private readonly Dictionary<int, ThreadSampleCollector> _threadCaches = new();
     private readonly Dictionary<uint, ThreadInfo> _submittedThreads = new();
-    private readonly Func<ulong, bool, IResolvedMethod> _resolve;
+    private readonly Func<ulong, IResolvedMethod> _resolve;
     private Action<InputChunk>? _chunkPublisher;
     private readonly Action<CallCountersMessage>? _callCountersPublisher;
 
@@ -29,7 +29,7 @@ internal sealed class SampleCollector
     private long _publishedTotalCount;
     public long TotalCount { get; private set; }
 
-    public SampleCollector(Func<ulong, bool, IResolvedMethod> resolve, Action<InputChunk>? chunkPublisher,
+    public SampleCollector(Func<ulong, IResolvedMethod> resolve, Action<InputChunk>? chunkPublisher,
         Action<CallCountersMessage>? callCountersPublisher)
     {
         _resolve = resolve;
@@ -74,7 +74,7 @@ internal sealed class SampleCollector
 
         if (!_threadCaches.TryGetValue(tid, out threadCache))
         {
-            threadCache = new ThreadSampleCollector(tid, _methodCache, _resolve);
+            threadCache = new ThreadSampleCollector(tid, _managedMethodCache, _resolve);
             _threadCaches.Add(tid, threadCache);
         }
 
@@ -108,8 +108,8 @@ internal sealed class SampleCollector
             StartValue = DateTime.UtcNow.TimeOfDay.TotalMilliseconds
         };
 
-        private readonly IpRangeCache<IResolvedMethod> _methodCache;
-        private readonly Func<ulong, bool, IResolvedMethod> _resolve;
+        private readonly IpRangeLookup<IResolvedMethod> _managedMethodCache;
+        private readonly Func<ulong, IResolvedMethod> _resolve;
         public int Tid { get; }
         public long ThreadTotalCount { get; set; }
 
@@ -118,10 +118,10 @@ internal sealed class SampleCollector
 
         private readonly List<int> _frameScratch = new(64);
 
-        public ThreadSampleCollector(int tid, IpRangeCache<IResolvedMethod> methodCache, Func<ulong, bool, IResolvedMethod> resolve)
+        public ThreadSampleCollector(int tid, IpRangeLookup<IResolvedMethod> methodCache, Func<ulong, IResolvedMethod> resolve)
         {
             Tid = tid;
-            _methodCache = methodCache;
+            _managedMethodCache = methodCache;
             _resolve = resolve;
 
             KernelPlaceholder = new ThreadMethodCounters(KernelModule.MethodPlaceholder);
@@ -136,7 +136,9 @@ internal sealed class SampleCollector
             ThreadTotalCount++;
             _frameScratch.Clear();
 
-            ThreadMethodCounters leafMethodCounter = TryGetOrCreateMethod(ips[0], ipSampleHeader.IsKernel);
+            ThreadMethodCounters leafMethodCounter = ipSampleHeader.IsKernel
+                ? KernelPlaceholder
+                : TryGetOrCreateMethod(ips[0]);
 
             var leafFrameIdx = leafMethodCounter.Method.Index;
             _frameScratch.Add(leafFrameIdx);
@@ -155,7 +157,7 @@ internal sealed class SampleCollector
                     break;
 
                 // ETW skips kernel frames, perf_event is configured not to receive them 
-                var callChainMethodCounter = TryGetOrCreateMethod(callChainIp, false);
+                var callChainMethodCounter = TryGetOrCreateMethod(callChainIp);
 
                 int frameIdx = callChainMethodCounter.Method.Index;
                 if (frameIdx != previousFrameId) // Mutually recursive calls do pass, only adjacent recursive frames are excluded
@@ -182,15 +184,13 @@ internal sealed class SampleCollector
             SampledProfile.FlatSamples!.Add(framesSpan);
         }
 
-        private ThreadMethodCounters TryGetOrCreateMethod(ulong ip, bool isKernel)
+        private ThreadMethodCounters TryGetOrCreateMethod(ulong ip)
         {
-            if (isKernel)
-                return KernelPlaceholder;
-
-            if (!_methodCache.TryFind(ip, out IResolvedMethod? method))
+            if (!_managedMethodCache.TryFind(ip, out IResolvedMethod? method))
             {
-                method = _resolve.Invoke(ip, false);
-                _methodCache.AddOrReplaceRanges(method);
+                method = _resolve(ip);
+                if (method.Module.IsKnownManaged)
+                    _managedMethodCache.AddOrReplaceRanges(method);
             }
 
             method.HitCount++;
@@ -240,7 +240,7 @@ internal sealed class SampleCollector
                     // ManagedResolvedMethod? rmm = methodCounter as ManagedResolvedMethod;
                     Console.WriteLine(
                         $"\t Own+:{ownPlusShare:N2}%, Own:{ownShare:N2}%, Total {totalShare:N2}% |" +
-                        $"  {methodCounter.Method} ({methodCounter.TotalCount}/{methodCounter.OwnCount}/{methodCounter.OwnPlusCount}/{ThreadTotalCount}), range count: {methodCounter.Method.IpRangeSet.Count} (implied {methodCounter.Method.IpRangeSet.ImpliedCount})"); // , IsDllImportAttribute={rmm?.IsDllImportAttribute}, IsLibraryImport={rmm?.IsLibraryImport}, IsDllImportPinvoke={rmm?.IsDllImportPinvoke}, IsInternalCall={rmm?.IsInternalCall}
+                        $"  {methodCounter.Method} ({methodCounter.TotalCount}/{methodCounter.OwnCount}/{methodCounter.OwnPlusCount}/{ThreadTotalCount}), range count: {methodCounter.Method.Ranges.Length} (implied {methodCounter.Method.ImpliedRangeCount})"); // , IsDllImportAttribute={rmm?.IsDllImportAttribute}, IsLibraryImport={rmm?.IsLibraryImport}, IsDllImportPinvoke={rmm?.IsDllImportPinvoke}, IsInternalCall={rmm?.IsInternalCall}
                 }
             }
 
@@ -282,7 +282,7 @@ internal sealed class SampleCollector
                 var managedMethod = resolvedMethod as ManagedResolvedMethod;
                 var frameInfo = new FrameInfo
                 {
-                    Name = managedMethod?.Metadata.Format(MetadataFormatting.Full) ?? resolvedMethod.GetName(),
+                    Name = managedMethod?.Metadata?.Format(MetadataFormatting.Full) ?? resolvedMethod.GetName(),
                     File = resolvedMethod.Module.ModuleName,
                     Type = resolvedMethod.GetFrameType(),
                     ModuleMvid = managedMethod?.ModuleMvid,
@@ -361,7 +361,7 @@ internal sealed class SampleCollector
                 var managedMethod = method as ManagedResolvedMethod;
                 message.Metadata.Frames.Add(new FrameInfo
                 {
-                    Name = managedMethod?.Metadata.Format(MetadataFormatting.Full) ?? method.GetName(),
+                    Name = managedMethod?.Metadata?.Format(MetadataFormatting.Full) ?? method.GetName(),
                     File = method.Module.ModuleName,
                     Type = method.GetFrameType(),
                     ModuleMvid = managedMethod?.ModuleMvid,
@@ -462,4 +462,6 @@ internal sealed class SampleCollector
             threadCollector.KernelPlaceholder.ResetCounters();
         }
     }
+
+    internal void Evict(ManagedResolvedMethod method) => _managedMethodCache.Evict(method);
 }

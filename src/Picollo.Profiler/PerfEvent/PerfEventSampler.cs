@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -11,9 +12,12 @@ using RuntimeInformation = System.Runtime.InteropServices.RuntimeInformation;
 
 namespace Picollo.Profiler.PerfEvent;
 
-internal sealed class PerfEventSampler : NativeSamplerBase
+internal sealed partial class PerfEventSampler : NativeSamplerBase
 {
     private static readonly ILogger Log = Logger.ForType<PerfEventSampler>();
+
+    private const int SamplesPerMappingRefresh = 4096;
+    private int _samplesUntilMappingRefresh = SamplesPerMappingRefresh;
 
     private readonly int _processId;
     private readonly ulong _sampleFrequency;
@@ -83,6 +87,7 @@ internal sealed class PerfEventSampler : NativeSamplerBase
         Exception? exception = null;
         try
         {
+            ReadExecutableMappings();
             var batchReadSize = 0;
             
             while (!cancellationToken.IsCancellationRequested)
@@ -100,18 +105,16 @@ internal sealed class PerfEventSampler : NativeSamplerBase
                         batchReadSize += record.Length;
                         OnPerfRecord(session.Tid, record);
                     }
+                }
 
-                    if (_outputWriter.ShouldFlush)
-                    {
-                        if (_outputWriter.NextFlushWillBlock)
-                        {
-                            Log.LogWarning($"{nameof(PerfEventSampler)} writer is back-pressured.");
-                            // TODO Drop samples if back-pressured for long, account for dropped samples, write same lost event as from perf_event later if cumulative lost > 0
-                            continue;
-                        }
-
+                // Mapping records from any ring can describe samples from another ring.
+                if (_outputWriter.ShouldFlush)
+                {
+                    // TODO Drop samples if back-pressured for long, account for dropped samples, write same lost event as from perf_event later if cumulative lost > 0
+                    if (_outputWriter.NextFlushWillBlock)
+                        Log.LogWarning($"{nameof(PerfEventSampler)} writer is back-pressured.");
+                    else
                         _outputWriter.Flush();
-                    }
                 }
 
                 if (batchReadSize < Environment.SystemPageSize)
@@ -161,7 +164,17 @@ internal sealed class PerfEventSampler : NativeSamplerBase
                         (uint osThreadId, bool isAdd) = tuple;
                         if (isAdd)
                         {
-                            var session = new PerfEventSamplingSession((int)osThreadId, _sampleFrequency);
+                            const int ESRCH = 3;
+                            PerfEventSamplingSession session;
+                            try
+                            {
+                                session = new PerfEventSamplingSession((int)osThreadId, _sampleFrequency);
+                            }
+                            catch (Win32Exception ex) when (ex.NativeErrorCode == ESRCH)
+                            {
+                                continue; // The thread exited before registration.
+                            }
+
                             session.Enable();
                             _sessions.Add(session);
                             Log.LogInformation($"Added a session for tid: {osThreadId}");
@@ -189,6 +202,11 @@ internal sealed class PerfEventSampler : NativeSamplerBase
         {
             case PerfEventType.PERF_RECORD_SAMPLE:
                 OnSampleRecord(record);
+                break;
+
+            case PerfEventType.PERF_RECORD_MMAP:
+            case PerfEventType.PERF_RECORD_MMAP2:
+                OnMappingRecord(record);
                 break;
 
             case PerfEventType.PERF_RECORD_LOST:
@@ -249,8 +267,10 @@ internal sealed class PerfEventSampler : NativeSamplerBase
                     if (ipCallchain >= unchecked((ulong)-4095)) // PERF_CONTEXT_* synthetic markers live in the top negative range
                         continue;
 
-                    if (callChainCount == 1 &&
-                        ipCallchain == leafIp) // It's not clear from docs if the callchain includes the leaf IP or not, skip in case it does
+                    if (!IsCanonicalX64Address(ipCallchain))
+                        continue;
+
+                    if (callChainCount == 1 && ipCallchain == leafIp) // On Linux x86-64, the user callchain repeats the sampled IP for user-mode samples.
                         continue;
 
                     BinaryPrimitives.WriteUInt64LittleEndian(ips[(callChainCount * sizeof(ulong))..], ipCallchain);
@@ -275,6 +295,13 @@ internal sealed class PerfEventSampler : NativeSamplerBase
         
         int tid = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(12));
         ulong timestamp = BinaryPrimitives.ReadUInt64LittleEndian(payload.Slice(16));
+        if (--_samplesUntilMappingRefresh == 0)
+        {
+            // Libraries can be mapped by threads whose perf rings we do not sample.
+            ReadExecutableMappings();
+            _samplesUntilMappingRefresh = SamplesPerMappingRefresh;
+        }
+
         uint cpu = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(24));
         ushort cpuMode = (ushort)(record.Header.Misc & PerfRecordMisc.PERF_RECORD_MISC_CPUMODE_MASK);
         bool isKernel = cpuMode is PerfRecordMisc.PERF_RECORD_MISC_KERNEL or PerfRecordMisc.PERF_RECORD_MISC_GUEST_KERNEL;
@@ -315,4 +342,7 @@ internal sealed class PerfEventSampler : NativeSamplerBase
     }
 
     public override void Dispose() => Stop();
+
+    // In a 57-bit canonical address, bits 63 through 56 are all equal.
+    private static bool IsCanonicalX64Address(ulong ip) => (ip >> 56) is 0 or 0xff;
 }

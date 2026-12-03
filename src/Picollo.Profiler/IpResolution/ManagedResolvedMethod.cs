@@ -1,21 +1,16 @@
 using System;
-using System.Collections.Immutable;
 using Picollo.Profiling.Messages;
 using Silhouette;
 
 namespace Picollo.Profiler.IpResolution;
 
-public class ManagedResolvedMethod : ResolvedMethod, IEquatable<ManagedResolvedMethod>
+public class ManagedResolvedMethod : ResolvedMethod
 {
-    public FunctionId FunctionId { get; }
-    public FunctionInfo FunctionInfo { get; }
-
-    public Key Identity { get; }
-
     public MethodMetadata Metadata { get; }
 
     public Guid? ModuleMvid => (Module as ManagedResolvedModule)?.Mvid;
-    public int? MethodToken => ModuleMvid.HasValue ? FunctionInfo.Token.Value : null;
+
+    public int? MethodToken { get; }
 
     public override string ClassName { get; }
 
@@ -27,41 +22,27 @@ public class ManagedResolvedMethod : ResolvedMethod, IEquatable<ManagedResolvedM
 
     public bool IsInternalCall { get; set; }
 
-    public ManagedResolvedMethod(FunctionId functionId,
-        FunctionInfo functionInfo,
-        ResolvedModule module,
-        string typeName,
-        string methodName,
-        string? returnType, // TODO Use these
-        ImmutableArray<string> parameterTypes,
-        MethodMetadata metadata,
-        ReadOnlySpan<IpRange> ipRanges) : base(module, methodName, ipRanges)
+    public ManagedResolvedMethod(ResolvedModule module,
+                                 MethodMetadata metadata,
+                                 ReadOnlySpan<IpRange> ipRanges,
+                                 FunctionInfo functionInfo)
+        : this(module,
+               metadata,
+               ipRanges,
+               ((module as ManagedResolvedModule)?.Mvid).HasValue && functionInfo.Token.Value != 0 ? functionInfo.Token.Value : null)
     {
-        FunctionId = functionId;
-        FunctionInfo = functionInfo;
-        Identity = new Key(module as ManagedResolvedModule, functionInfo);
+        if (functionInfo.Token.Value != 0 && module is ManagedResolvedModule { IsDynamic: false } managedModule)
+            managedModule.Methods[functionInfo.Token] = this;
+    }
+
+    public ManagedResolvedMethod(ResolvedModule module,
+                                 MethodMetadata metadata,
+                                 ReadOnlySpan<IpRange> ipRanges,
+                                 int? methodToken)
+        : base(module, metadata.Name, ipRanges)
+    {
+        MethodToken = methodToken;
         Metadata = metadata;
-        ClassName = typeName;
+        ClassName = metadata.DeclaringType.FullName;
     }
-
-    public bool Equals(ManagedResolvedMethod? other)
-    {
-        if (other is null)
-            return false;
-
-        if (ReferenceEquals(this, other))
-            return true;
-
-        return Identity == other.Identity;
-    }
-
-    public override bool Equals(object? obj) => obj is ManagedResolvedMethod other && Equals(other);
-
-    public override int GetHashCode() => Identity.GetHashCode();
-
-    public readonly record struct Key(Guid? Mvid, ModuleId ModuleId, MdToken Token)
-    {
-        public Key(ManagedResolvedModule? module, FunctionInfo functionInfo)
-            : this(module?.Mvid, module?.Mvid.HasValue == true ? default : functionInfo.ModuleId, functionInfo.Token) { }
-    };
 }

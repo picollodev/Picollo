@@ -82,6 +82,12 @@ internal static class PicolloConstants
 
     public const string VdsoModuleName = "[vdso]";
     public const string DynamicModuleName = "[dynamic]";
+    public const string JitModuleName = "[jit]";
+    public const string UnknownModuleName = "[unknown]";
+    public const string UnknownModuleOrClassName = "Unknown";
+    public const string UnknownMethodName = "Unknown";
+    public const string UnknownManagedMethodName = "unknown_managed";
+    public const string UnknownNativeMethodName = "unknown_native";
     
     // Is should be a GZiped NDJSON, so it's "profile compressed lines"
     public const string ProfileOutputExtension = ".pcl";

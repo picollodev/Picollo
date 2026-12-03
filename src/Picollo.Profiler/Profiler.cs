@@ -29,9 +29,10 @@ internal class Profiler : IStartStop
     private readonly CorProfiler _corProfiler;
 
     private readonly ThreadsLookup _threads;
-    private readonly SingleProducerSingleConsumerQueue<(ThreadInfo threadInfo, int action /*1 - add, 0 - reevaluate, -1 - remove*/)> _threadsQueue = new();
+    private readonly SingleProducerSingleConsumerQueue<(CallbackAction Action, object Target)> _callbackQueue = new();
 
-    private readonly INativeIpSampler _sampler;
+    private readonly INativeIpSampler _nativeSampler;
+    private readonly PerfMapResolver? _perfMapResolver;
     private Thread? _samplerThread;
     private readonly SampleCollector _sampleCollector;
     private readonly Action<Exception> _onFailure;
@@ -69,7 +70,7 @@ internal class Profiler : IStartStop
     }
 
     public Profiler(CorProfiler corProfiler, Action<InputChunk>? chunkPublisher, Action<CallCountersMessage>? callCountersPublisher,
-        Action<Exception> onFailure)
+        CancellationToken globalCancellationToken, Action<Exception> onFailure)
     {
         ArgumentNullException.ThrowIfNull(onFailure);
 
@@ -94,10 +95,11 @@ internal class Profiler : IStartStop
         else
             throw new PlatformNotSupportedException();
 
-        _sampler = sampler;
-        _sampleCollector = new SampleCollector(_corProfiler.ResolveMethod, chunkPublisher, callCountersPublisher);
+        _nativeSampler = sampler;
+        _perfMapResolver = PerfMapResolver.GetForCurrentProcess(globalCancellationToken, corProfiler.OnPerfMapSymbolReplaced);
+        _sampleCollector = new SampleCollector(ResolveUserMethod, chunkPublisher, callCountersPublisher);
         _onFailure = onFailure;
-        Log.LogDebug($"Profiler created with sampler {_sampler.GetType().Name}");
+        Log.LogDebug($"Profiler created with sampler {_nativeSampler.GetType().Name}");
     }
 
     /// <summary>
@@ -109,15 +111,13 @@ internal class Profiler : IStartStop
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _cts = cts;
 
-        ThreadStart samplerBody = () =>
+        void SamplerBody()
         {
             Log.LogDebug("Sampler thread entered");
             _corProfiler.ICorProfilerInfo15.InitializeCurrentThread().ThrowIfFailed();
             Log.LogDebug("Sampler thread initialized for profiler API calls");
-            var result = _corProfiler.ICorProfilerInfo5.SetEventMask2(COR_PRF_MONITOR.COR_PRF_MONITOR_THREADS
-                                                                      | COR_PRF_MONITOR.COR_PRF_MONITOR_JIT_COMPILATION,
-                COR_PRF_HIGH_MONITOR.COR_PRF_HIGH_MONITOR_NONE
-            );
+            var result = _corProfiler.SetEventMask(COR_PRF_MONITOR.COR_PRF_MONITOR_THREADS |
+                                                   COR_PRF_MONITOR.COR_PRF_MONITOR_JIT_COMPILATION);
 
             if (!result.IsOK)
                 Log.LogError($"Call to init {nameof(ICorProfilerInfo5.SetEventMask2)} failed with code {result}"); // TODO maybe fail
@@ -131,13 +131,13 @@ internal class Profiler : IStartStop
 
                 if (shouldAdd)
                 {
-                    _sampler.OnThreadAdded(threadInfo.OsThreadId);
+                    _nativeSampler.OnThreadAdded(threadInfo.OsThreadId);
                     _sampleCollector.OnThreadSubmitted(threadInfo);
                     threadInfo.SumbittedTo = Id;
                 }
             }
 
-            _sampler.Start(cts.Token);
+            _nativeSampler.Start(cts.Token);
             Log.LogDebug("Native sampler started");
 
             try
@@ -151,10 +151,11 @@ internal class Profiler : IStartStop
                 long chunkSamplesCount = 0;
                 var state = State;
 
-                // TODO Add ReadFrame methods on FramedReader that return ReadResult with a full frame only, with timeout and cancellation.
-                foreach (var frame in _sampler.Output.ConsumeFrames(cts.Token))
+                foreach (var frame in _nativeSampler.Output.ConsumeFrames(timeoutMilliseconds: 100, cancellationToken: cts.Token))
                 {
-                    ProcessThreads();
+                    ProcessCallbacks();
+                    if (frame.IsEmpty)
+                        continue;
 
                     var payload = frame;
 
@@ -173,8 +174,7 @@ internal class Profiler : IStartStop
                         sampleData = scratchBuffer.AsSpan(0, payloadLength);
                     }
 
-                    if (sampleData.Length < IpSampleHeader.Size + sizeof(ulong) ||
-                        (sampleData.Length - IpSampleHeader.Size) % sizeof(ulong) != 0)
+                    if (sampleData.Length < IpSampleHeader.Size + sizeof(ulong) || (sampleData.Length - IpSampleHeader.Size) % sizeof(ulong) != 0)
                     {
                         Log.LogWarning($"Cannot process malformed IP sample frame with length {sampleData.Length}");
                         break;
@@ -190,6 +190,7 @@ internal class Profiler : IStartStop
                             _sampleCollector.DropSamples();
                             _sampleCollector.ResetCallCounters();
                         }
+
                         _sampleCollector.SetSegmentName(ChunkName);
                         _hasNewName = false;
                         chunkSamplesCount = 0;
@@ -210,6 +211,7 @@ internal class Profiler : IStartStop
                             _sampleCollector.DropSamples();
                             _sampleCollector.ResetCallCounters();
                         }
+
                         state = newState;
                         _hasNewState = false;
                         chunkSamplesCount = 0;
@@ -249,72 +251,87 @@ internal class Profiler : IStartStop
             catch (ObjectDisposedException) when (cts.IsCancellationRequested) { }
             finally
             {
-                Log.LogDebug("Sampler loop exited; clearing profiler event masks");
+                Log.LogDebug("Sampler loop exited; clearing sampler event flags");
 
-                result = _corProfiler.ICorProfilerInfo5.SetEventMask2(COR_PRF_MONITOR.COR_PRF_MONITOR_NONE,
-                    COR_PRF_HIGH_MONITOR.COR_PRF_HIGH_MONITOR_NONE);
+                result = _corProfiler.SetEventMask();
 
                 if (!result.IsOK)
-                    Log.LogError($"Call to clear {nameof(ICorProfilerInfo5.SetEventMask2)} failed with code {result}");
-
+                    Log.LogError($"Failed to clear sampler event flags: {result}");
 
                 _threads.Reset();
             }
 
             return;
 
-            void ProcessThreads()
+            void ProcessCallbacks()
             {
                 // ReSharper disable once InconsistentlySynchronizedField - this is single consumer, while producers can race theoretically.
-                while (_threadsQueue.TryDequeue(out var tuple))
+                while (_callbackQueue.TryDequeue(out var callback))
                 {
-                    (ThreadInfo threadInfo, int action) = tuple;
-
-                    if (action == 1)
+                    switch (callback.Action)
                     {
-                        var shouldAdd = threadInfo.IsComplete && !_threads.IsExcluded(threadInfo) && threadInfo.SumbittedTo != Id;
+                        case CallbackAction.AddThread:
+                        {
+                            var threadInfo = (ThreadInfo)callback.Target;
+                            var shouldAdd = threadInfo.IsComplete && !_threads.IsExcluded(threadInfo) && threadInfo.SumbittedTo != Id;
 
-                        if (shouldAdd)
-                        {
-                            _sampler.OnThreadAdded(threadInfo.OsThreadId);
-                            _sampleCollector.OnThreadSubmitted(threadInfo);
-                            threadInfo.SumbittedTo = Id;
+                            if (shouldAdd)
+                            {
+                                _nativeSampler.OnThreadAdded(threadInfo.OsThreadId);
+                                _sampleCollector.OnThreadSubmitted(threadInfo);
+                                threadInfo.SumbittedTo = Id;
+                            }
+                            break;
                         }
-                    }
-                    else if (action == -1)
-                    {
-                        if (threadInfo.SumbittedTo == Id)
+                        case CallbackAction.RemoveThread:
                         {
-                            _sampler.OnThreadRemoved(threadInfo.OsThreadId);
-                            threadInfo.SumbittedTo = 0;
+                            var threadInfo = (ThreadInfo)callback.Target;
+                            if (threadInfo.SumbittedTo == Id)
+                            {
+                                _nativeSampler.OnThreadRemoved(threadInfo.OsThreadId);
+                                threadInfo.SumbittedTo = 0;
+                            }
+                            break;
                         }
-                    }
-                    else
-                    {
-                        var isSubmitted = threadInfo.SumbittedTo == Id;
-                        var isExluded = _threads.IsExcluded(threadInfo);
+                        case CallbackAction.ReevaluateThread:
+                        {
+                            var threadInfo = (ThreadInfo)callback.Target;
+                            var isSubmitted = threadInfo.SumbittedTo == Id;
+                            var isExcluded = _threads.IsExcluded(threadInfo);
 
-                        if (isSubmitted && isExluded)
-                        {
-                            _sampler.OnThreadRemoved(threadInfo.OsThreadId);
-                            threadInfo.SumbittedTo = 0;
+                            if (isSubmitted && isExcluded)
+                            {
+                                _nativeSampler.OnThreadRemoved(threadInfo.OsThreadId);
+                                threadInfo.SumbittedTo = 0;
+                            }
+                            else if (threadInfo.IsComplete && !isSubmitted && !isExcluded)
+                            {
+                                _nativeSampler.OnThreadAdded(threadInfo.OsThreadId);
+                                _sampleCollector.OnThreadSubmitted(threadInfo);
+                                threadInfo.SumbittedTo = Id;
+                            }
+                            break;
                         }
-                        else if (threadInfo.IsComplete && !isSubmitted && !isExluded)
-                        {
-                            _sampler.OnThreadAdded(threadInfo.OsThreadId);
-                            _sampleCollector.OnThreadSubmitted(threadInfo);
-                            threadInfo.SumbittedTo = Id;
-                        }
+                        case CallbackAction.UnloadModule:
+                            UnloadModule((ManagedResolvedModule)callback.Target);
+                            break;
+                        case CallbackAction.UnloadDynamicMethod:
+                            UnloadDynamicMethod((ManagedResolvedMethod)callback.Target);
+                            break;
+                        case CallbackAction.PerfMapSymbolReplaced:
+                            if (((PerfMapResolver.PerfMapSymbol)callback.Target).Method is { } method)
+                                _sampleCollector.Evict(method);
+                            break;
                     }
                 }
             }
-        };
+        }
 
         _samplerThread = new Thread(() =>
         {
             try
             {
-                samplerBody();
+                SamplerBody();
             }
             catch (Exception ex)
             {
@@ -322,14 +339,13 @@ internal class Profiler : IStartStop
 
                 try
                 {
-                    var clearResult = _corProfiler.ICorProfilerInfo5.SetEventMask2(COR_PRF_MONITOR.COR_PRF_MONITOR_NONE,
-                        COR_PRF_HIGH_MONITOR.COR_PRF_HIGH_MONITOR_NONE);
+                    var clearResult = _corProfiler.SetEventMask();
                     if (!clearResult.IsOK)
-                        Log.LogError($"Call to clear {nameof(ICorProfilerInfo5.SetEventMask2)} after failure returned {clearResult}");
+                        Log.LogError($"Failed to clear sampler event flags after sampler failure: {clearResult}");
                 }
                 catch (Exception clearException)
                 {
-                    Log.LogError(clearException, "Cannot clear profiler event masks after sampler failure");
+                    Log.LogError(clearException, "Cannot clear sampler event flags after sampler failure");
                 }
 
                 _threads.Reset();
@@ -343,6 +359,10 @@ internal class Profiler : IStartStop
                     Log.LogError(disconnectException, "Cannot disconnect failed profiler session");
                 }
             }
+            finally
+            {
+                _nativeSampler.OnSampleConsumerStopped();
+            }
         })
         {
             IsBackground = true,
@@ -353,28 +373,10 @@ internal class Profiler : IStartStop
         Log.LogDebug("Sampler thread started");
     }
 
-    public void AddThread(ThreadInfo threadInfo)
+    internal void EnqueueCallback(CallbackAction action, object target)
     {
-        lock (_threadsQueue)
-        {
-            _threadsQueue.Enqueue((threadInfo, 1));
-        }
-    }
-
-    public void OnThreadDestroyed(ThreadInfo threadInfo)
-    {
-        lock (_threadsQueue)
-        {
-            _threadsQueue.Enqueue((threadInfo, -1));
-        }
-    }
-
-    public void OnThreadRenamed(ThreadInfo threadInfo)
-    {
-        lock (_threadsQueue)
-        {
-            _threadsQueue.Enqueue((threadInfo, 0));
-        }
+        lock (_callbackQueue)
+            _callbackQueue.Enqueue((action, target));
     }
 
     public void Stop()
@@ -389,7 +391,7 @@ internal class Profiler : IStartStop
 
         cts.Cancel();
 
-        _sampler.Stop();
+        _nativeSampler.Stop();
         Log.LogDebug("Native sampler stop requested");
 
         var joined = _samplerThread?.Join(1000) ?? false;
@@ -427,4 +429,53 @@ internal class Profiler : IStartStop
     }
 
     public void Dispose() => Stop();
+
+    private IResolvedMethod ResolveUserMethod(ulong ip)
+    {
+        if (_corProfiler.TryGetManagedFunction(ip, out var function))
+        {
+            var managedMethod = _corProfiler.ResolveManagedMethod(ip, function);
+            managedMethod ??= _perfMapResolver?.ResolveManagedMethod(ip);
+            if (managedMethod is not null)
+                return managedMethod;
+
+            if (Log.IsEnabled(LogLevel.Debug))
+                Log.LogDebug("No method name for managed IP 0x{IP:x}. CLR function ID {FunctionId}", ip, function.FunctionId.Value);
+            return UnknownModule.ManagedPlaceholder;
+        }
+
+        if (_perfMapResolver?.ResolveManagedMethod(ip) is { } perfMapMethod)
+            return perfMapMethod;
+
+        if (_nativeSampler.TryGetCachedNativeMethod(ip, out var nativeMethod))
+            return nativeMethod;
+
+        nativeMethod = _nativeSampler.ResolveNativeMethod(ip);
+
+        if (nativeMethod is not null)
+            return nativeMethod;
+
+        if (Log.IsEnabled(LogLevel.Debug))
+            Log.LogDebug("No applicable mapping or symbol for native IP 0x{IP:x}", ip);
+        return UnknownModule.NativePlaceholder;
+    }
+
+    private void UnloadModule(ManagedResolvedModule module)
+    {
+        if (Log.IsEnabled(LogLevel.Debug))
+            Log.LogDebug("Evicting cached ranges for unloaded module {ModuleName} with {MethodCount} resolved methods",
+                module.ModuleName, module.Methods.Count);
+
+        foreach (var entry in module.Methods)
+            _sampleCollector.Evict(entry.Value);
+    }
+
+    private void UnloadDynamicMethod(ManagedResolvedMethod method)
+    {
+        if (Log.IsEnabled(LogLevel.Debug))
+            Log.LogDebug("Evicting cached ranges for unloaded dynamic method {MethodName} (frame {FrameId})",
+                method.MethodName, method.Index);
+
+        _sampleCollector.Evict(method);
+    }
 }

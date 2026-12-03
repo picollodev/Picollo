@@ -32,8 +32,13 @@ namespace Picollo.Internal.SyncPipelines
         /// <returns>The flush result.</returns>
         public abstract ValueTask<FlushResult> FlushAsync(int timeoutMilliseconds = Timeout.Infinite, CancellationToken cancellationToken = default);
 
-        /// <summary>Notifies the <see cref="System.IO.Pipelines.PipeWriter" /> that <paramref name="bytes" /> bytes were written to the output <see cref="System.Span{T}" /> or <see cref="System.Memory{T}" />. You must request a new buffer after calling <see cref="System.IO.Pipelines.PipeWriter.Advance(int)" /> to continue writing more data; you cannot write to a previously acquired buffer.</summary>
-        /// <param name="bytes">The number of bytes written to the <see cref="System.Span{T}" /> or <see cref="System.Memory{T}" />.</param>
+        /// <summary>Advances the write position by the number of bytes written.</summary>
+        /// <remarks>
+        /// The advanced bytes remain writable until the writer starts a flush or completes.
+        /// For example, a writer can reserve a frame length, advance past it, and fill it in
+        /// after writing the payload, even when the payload extends into another segment.
+        /// </remarks>
+        /// <param name="bytes">The number of bytes written to the current buffer.</param>
         public abstract void Advance(int bytes);
 
         /// <summary>Returns a <see cref="System.Memory{T}" /> to write to that is at least the requested size, as specified by the <paramref name="sizeHint" /> parameter.</summary>
@@ -41,7 +46,7 @@ namespace Picollo.Internal.SyncPipelines
         /// <returns>A memory buffer of at least <paramref name="sizeHint" /> bytes. If <paramref name="sizeHint" /> is 0, returns a non-empty buffer of arbitrary size.</returns>
         /// <remarks>There is no guarantee that successive calls will return the same buffer or the same-sized buffer.
         /// This method never returns <see cref="System.Memory{T}.Empty" />, but it throws an <see cref="System.OutOfMemoryException" /> if the requested buffer size is not available.
-        /// You must request a new buffer after calling <see cref="System.IO.Pipelines.PipeWriter.Advance" /> to continue writing more data; you cannot write to a previously acquired buffer.</remarks>
+        /// After advancing, request a new buffer to append data. See <see cref="Advance"/> for the lifetime of the advanced bytes.</remarks>
         /// <exception cref="System.OutOfMemoryException">The requested buffer size is not available.</exception>
         public abstract Memory<byte> GetMemory(int sizeHint = 0);
 
@@ -50,7 +55,7 @@ namespace Picollo.Internal.SyncPipelines
         /// <returns>A buffer of at least <paramref name="sizeHint" /> bytes. If <paramref name="sizeHint" /> is 0, returns a non-empty buffer of arbitrary size.</returns>
         /// <remarks>There is no guarantee that successive calls will return the same buffer or the same-sized buffer.
         /// This method never returns <see cref="System.Span{T}.Empty" />, but it throws an <see cref="System.OutOfMemoryException" /> if the requested buffer size is not available.
-        /// You must request a new buffer after calling <see cref="System.IO.Pipelines.PipeWriter.Advance(int)" /> to continue writing more data; you cannot write to a previously acquired buffer.</remarks>
+        /// After advancing, request a new buffer to append data. See <see cref="Advance"/> for the lifetime of the advanced bytes.</remarks>
         /// <exception cref="System.OutOfMemoryException">The requested buffer size is not available.</exception>
         public abstract Span<byte> GetSpan(int sizeHint = 0);
 

@@ -21,10 +21,9 @@ public class PerfSessionSamples
             .WithPinned(true) // Schedule all or nothing
             .WithKernel(false) // Depends, for pure C# userspace code better to have it false
             .WithEnabled(true) // Start as enabled, usually the right choice unless there are reasons, e.g. multiple sessions
-            // .WithHardwareCounters(PerfHwId.CpuCycles)
-            // .WithHardwareCounters(PerfHwId.Instructions)
-            // .WithHardwareCounters(PerfHwId.RefCpuCycles)
-            .WithFixedCounters() // Same as the 3 commented above. They are usually available and do not consume programmable counter slots
+            .WithHardwareCounter(PerfHardwareCounterId.Instructions)
+            .WithHardwareCounter(PerfHardwareCounterId.CpuCycles)
+            .WithHardwareCounter(PerfHardwareCounterId.RefCpuCycles)
             .WithHardwareCounter(PerfHardwareCounterId.BranchMisses)
             .WithCacheCounter(PerfCacheCounterId.L1DReadMiss)
             .WithCacheCounter(PerfCacheCounterId.L1IReadMiss)

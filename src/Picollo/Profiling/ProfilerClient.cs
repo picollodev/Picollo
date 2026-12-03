@@ -120,6 +120,7 @@ public static class ProfilerClient
         const int retryLimit = 10;
         var retryCount = 0;
         var attachedDiagnosticClient = false;
+        DiagnosticsClient? client = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -148,7 +149,7 @@ public static class ProfilerClient
             if (!attachedDiagnosticClient)
             {
                 Log($"Attaching native profiler to process {processId}");
-                var client = new DiagnosticsClient(processId);
+                client = new DiagnosticsClient(processId);
                 client.AttachProfiler(
                     attachTimeout: TimeSpan.FromSeconds(10),
                     profilerGuid: new(GuidStr),
@@ -238,6 +239,19 @@ public static class ProfilerClient
 
             Log("Starting session processing");
             _ = profilerSession.ProcessSessionAsync();
+
+            if (profilerConfiguration.EnablePerfMapOnAttach && OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    client ??= new DiagnosticsClient(processId);
+                    client.EnablePerfMap(PerfMapType.PerfMap);
+                }
+                catch (Exception ex)
+                {
+                    Log($"Perf map unavailable for process {processId}: {ex.Message}");
+                }
+            }
 
             Log("Sending session configuration");
             profilerSession.SendConfiguration(configuration);

@@ -21,7 +21,16 @@ internal sealed class FramedSyncPipeReader
         _reader = pipe.Reader;
     }
 
-    public IEnumerable<ReadOnlySequence<byte>> ConsumeFrames(CancellationToken cancellationToken = default)
+    /// <summary>Yields frame payloads, waiting indefinitely for more data unless canceled or completed.</summary>
+    public IEnumerable<ReadOnlySequence<byte>> ConsumeFrames(CancellationToken cancellationToken = default) =>
+        ConsumeFrames(Timeout.Infinite, cancellationToken);
+
+    /// <summary>Yields frame payloads and an empty sequence each time a read times out.</summary>
+    /// <remarks>A timeout and a zero-length payload yield the same empty frame.
+    /// A partial frame stays buffered across timeouts until its remaining bytes arrive.</remarks>
+    /// <param name="timeoutMilliseconds">Maximum wait for more data per read, or <see cref="Timeout.Infinite"/>.</param>
+    /// <param name="cancellationToken">Cancels enumeration.</param>
+    public IEnumerable<ReadOnlySequence<byte>> ConsumeFrames(int timeoutMilliseconds, CancellationToken cancellationToken = default)
     {
         EnsureActive();
 
@@ -35,11 +44,17 @@ internal sealed class FramedSyncPipeReader
                 ReadResult result;
                 try
                 {
-                    result = _reader.Read(cancellationToken: ct);
+                    result = _reader.Read(timeoutMilliseconds, ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     break;
+                }
+
+                if (result.IsTimedOut)
+                {
+                    yield return ReadOnlySequence<byte>.Empty;
+                    continue;
                 }
 
                 ReadOnlySequence<byte> remaining = result.Buffer;
